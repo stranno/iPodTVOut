@@ -1,0 +1,10 @@
+# Do not distribute copyrighted firmware or test disk images.
+*.bin
+*.ipsw
+*.img
+*.raw
+*.rom
+*.elf
+*.vll
+__pycache__/
+*.pyc
