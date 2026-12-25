@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 import struct
 import sys
+import zipfile
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,9 @@ class Profile:
 
 
 PROFILES = (
+    Profile('5.5G Apple 1.3', 'c32abc5ffcd68df22df5c90f13c1df272456baa703648e8ce48c9e856ae0eeb9',
+            0xd43000, 0x5000, 0x736000, 0x169f44, 0x28bb6c, 0x28bb88,
+            0x1b5390, 0x1081e0d4, 0x28c664, 0x1cc7b8, 0x1cc6f0, 0x73a8c0),
     Profile('5.5G Linka 1.3', 'e7e45a16adfd2b1f194ebfaa41e7fe6106e56a7faff438b19edae3a2916eb145',
             0xd43000, 0x5000, 0x736000, 0x169f44, 0x28bb6c, 0x28bb88,
             0x1b5390, 0x1081e0d4, 0x28c664, 0x1cc7b8, 0x1cc6f0, 0x73a8c0),
@@ -52,6 +57,65 @@ def sha(data):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class FirmwareInput:
+    data: bytes
+    member: Optional[str] = None
+    manifest: Optional[bytes] = None
+
+
+def read_input(path):
+    """Read an exact raw payload or an IPSW containing a root firmware member.
+
+    The archive is never extracted to disk. Only the known payload sizes and
+    the optional manifest are read; unexpected or duplicate members are refused
+    rather than silently dropped when repacking.
+    """
+    if path.suffix.lower() != '.ipsw' and not zipfile.is_zipfile(path):
+        return FirmwareInput(path.read_bytes())
+    with zipfile.ZipFile(path, 'r') as archive:
+        members = archive.infolist()
+        names = [entry.filename for entry in members]
+        require(len(names) == len(set(names)), 'Duplicate IPSW member')
+        firmware = [entry for entry in members
+                    if entry.filename.startswith('Firmware-')
+                    and '/' not in entry.filename and '\\' not in entry.filename
+                    and not entry.is_dir()]
+        require(len(firmware) == 1, 'Expected exactly one root Firmware-* member')
+        entry = firmware[0]
+        require(set(names) <= {entry.filename, 'manifest.plist'},
+                'Unexpected IPSW members')
+        require(entry.file_size in {p.size for p in PROFILES},
+                'Unsupported IPSW firmware size')
+        manifest = None
+        if 'manifest.plist' in names:
+            info = archive.getinfo('manifest.plist')
+            require(info.file_size <= 1024 * 1024, 'IPSW manifest is too large')
+            manifest = archive.read(info)
+        return FirmwareInput(archive.read(entry), entry.filename, manifest)
+
+
+def write_output(path, data, source):
+    """Write a new raw BIN, or an emulator-only IPSW preserving its member names."""
+    as_ipsw = path.suffix.lower() == '.ipsw'
+    require(not as_ipsw or source.member is not None,
+            'IPSW output requires an IPSW input (preserve its firmware member)')
+    # Exclusive creation: never overwrite the caller's firmware or test image.
+    with path.open('xb') as f:
+        try:
+            if as_ipsw:
+                with zipfile.ZipFile(f, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(source.member, data)
+                    if source.manifest is not None:
+                        archive.writestr('manifest.plist', source.manifest)
+            else:
+                f.write(data)
+        except Exception:
+            f.close()
+            path.unlink()
+            raise
 
 
 def checksum(data, p):
@@ -175,9 +239,9 @@ def inspect(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='operation', required=True)
-    i = sub.add_parser('inspect', help='Read-only exact profile and checksum verification')
+    i = sub.add_parser('inspect', help='Verify an exact BIN or IPSW without modifying it')
     i.add_argument('input', type=Path)
-    m = sub.add_parser('make', help='Generate an UNTESTED experimental copy, never flash')
+    m = sub.add_parser('make', help='Generate an UNTESTED BIN or emulator-only IPSW')
     m.add_argument('input', type=Path)
     m.add_argument('output', type=Path)
     m.add_argument('--mode', choices=['dac-only','redirect'], required=True)
@@ -185,19 +249,25 @@ def main():
     m.add_argument('--acknowledge-untested', action='store_true', required=True)
     a = parser.parse_args()
     try:
-        data = a.input.read_bytes()
+        source = read_input(a.input)
         if a.operation == 'inspect':
-            result = inspect(data)
+            result = inspect(source.data)
         else:
             require(a.input.resolve() != a.output.resolve(), 'Output must not be the input')
             require(not a.output.exists(), 'Refusing to overwrite an existing output')
-            modified, result = patch(data, a.mode, a.standard)
-            with a.output.open('xb') as f:
-                f.write(modified)
+            modified, result = patch(source.data, a.mode, a.standard)
+            write_output(a.output, modified, source)
             result['output'] = str(a.output)
+            result['output_format'] = 'ipsw' if a.output.suffix.lower() == '.ipsw' else 'bin'
+            if result['output_format'] == 'ipsw':
+                result['archive_sha256'] = sha(a.output.read_bytes())
+                result['warning'] += '; IPSW FOR EMULATOR TESTS ONLY'
+        if source.member is not None:
+            result['input_format'] = 'ipsw'
+            result['firmware_member'] = source.member
         print(json.dumps(result, indent=2))
         return 0
-    except (OSError, ValueError, struct.error) as e:
+    except (OSError, ValueError, struct.error, zipfile.BadZipFile, RuntimeError) as e:
         print(f'Error: {e}', file=sys.stderr)
         return 1
 
