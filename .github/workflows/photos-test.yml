@@ -1,0 +1,34 @@
+name: Validate photo importer
+on:
+  push:
+    paths:
+      - 'ipod_photos.py'
+      - 'tests/test_photos*.py'
+      - '.github/workflows/photos-test.yml'
+  pull_request:
+    paths:
+      - 'ipod_photos.py'
+      - 'tests/test_photos*.py'
+      - '.github/workflows/photos-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  photos:
+    runs-on: ubuntu-24.04
+    env:
+      REQUIRE_LIBGPOD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install independent photo decoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgpod4t64
+          python -m pip install Pillow
+      - name: Verify writer, read-back flow and libgpod decoding
+        run: python -m unittest discover -s tests -p "test_photos*.py" -v
